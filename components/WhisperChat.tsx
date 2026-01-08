@@ -17,6 +17,12 @@ import { MessageSquare, Mic, Send, X, Sparkles, Volume2, StopCircle } from 'luci
 import { searchMedia } from '../services/gemini';
 import { MARK_AS_WATCHED_TOOL_DESCRIPTION, SYSTEM_INSTRUCTION_TEMPLATE } from '../constants/prompts';
 import { API_KEY } from '../lib/env';
+import {
+  createRecommenderSession,
+  sendRecommenderMessage,
+  sendRecommenderFunctionResponses,
+  AgentFunctionCall,
+} from '../services/ai/cloudAgents';
 
 interface WhisperChatProps {
   items: MediaItem[];
@@ -34,6 +40,7 @@ const WhisperChat: React.FC<WhisperChatProps> = ({ items, users, onAdd, onUpdate
   const [history, setHistory] = useState<Content[]>([]);
 
   const recordingRef = useRef<Audio.Recording | null>(null);
+  const recommenderSessionRef = useRef<string | null>(null);
 
   const markAsWatchedTool: FunctionDeclaration = {
     name: 'markAsWatched',
@@ -49,6 +56,7 @@ const WhisperChat: React.FC<WhisperChatProps> = ({ items, users, onAdd, onUpdate
   };
 
   const getSystemContext = () => {
+    console.log('Legacy Agent: building system context');
     const watched = items.filter(i => {
       return i.rating !== undefined || Object.values(i.userStatus).some((s: WatchInfo) => s.watched || (s.watchedEpisodes?.length || 0) > 0);
     });
@@ -61,7 +69,30 @@ const WhisperChat: React.FC<WhisperChatProps> = ({ items, users, onAdd, onUpdate
     return SYSTEM_INSTRUCTION_TEMPLATE(historyText.substring(0, 10000));
   };
 
+  const routeAgent = (text: string) => {
+    const normalized = text.toLowerCase();
+    if (normalized.includes('buscar') || normalized.includes('search') || normalized.includes('encuentra')) {
+      console.log('Router: selected searcher agent');
+      return 'searcher';
+    }
+    if (
+      normalized.includes('vi ') ||
+      normalized.includes('visto') ||
+      normalized.includes('terminé') ||
+      normalized.includes('terminado') ||
+      normalized.includes('ya vi') ||
+      normalized.includes('marca') ||
+      normalized.includes('marcar')
+    ) {
+      console.log('Router: selected librarian agent');
+      return 'librarian';
+    }
+    console.log('Router: selected recommender agent');
+    return 'recommender';
+  };
+
   const executeMarkAsWatched = async (args: any) => {
+    console.log('Tool: markAsWatched called', args);
     const title = args.title;
     const who = args.who || 'Jesus';
     const targetIds = who === 'ambos' ? [users[0].id, users[1].id] : (who === 'Julia' ? [users[1].id] : [users[0].id]);
@@ -86,8 +117,47 @@ const WhisperChat: React.FC<WhisperChatProps> = ({ items, users, onAdd, onUpdate
     setMessages(prev => [...prev, { id: Date.now() + Math.random(), role, text }]);
   };
 
+  const ensureRecommenderSession = async () => {
+    if (recommenderSessionRef.current) return recommenderSessionRef.current;
+    console.log('Vertex Agent: session missing, creating a new one');
+    const sessionName = await createRecommenderSession();
+    recommenderSessionRef.current = sessionName;
+    console.log('Vertex Agent: session ready', sessionName);
+    return sessionName;
+  };
+
+  const handleFunctionCalls = async (sessionName: string, functionCalls: AgentFunctionCall[]) => {
+    console.log('Vertex Agent: handling function calls', functionCalls);
+    const responses = await Promise.all(functionCalls.map(async (call) => {
+      if (call.name === 'markAsWatched') {
+        const result = await executeMarkAsWatched(call.args);
+        return { name: call.name, response: { result } };
+      }
+      return { name: call.name, response: { result: `No handler for ${call.name}` } };
+    }));
+    return sendRecommenderFunctionResponses(sessionName, responses);
+  };
+
+  const sendToRecommenderAgent = async (text: string) => {
+    if (!API_KEY) return;
+    console.log('Vertex Agent: sending user message', text);
+    const sessionName = await ensureRecommenderSession();
+    const response = await sendRecommenderMessage(sessionName, text, [markAsWatchedTool]);
+    if (response.functionCalls.length > 0) {
+      const followup = await handleFunctionCalls(sessionName, response.functionCalls);
+      if (followup.text) {
+        appendMessage('model', followup.text);
+      }
+      return;
+    }
+    if (response.text) {
+      appendMessage('model', response.text);
+    }
+  };
+
   const sendMessage = async (text: string) => {
     if (!API_KEY) return;
+    const routedAgent = routeAgent(text);
     const ai = new GoogleGenAI({ apiKey: API_KEY });
     const userContent: Content = { role: 'user', parts: [{ text }] };
     const nextHistory = [...history, userContent];
@@ -96,6 +166,13 @@ const WhisperChat: React.FC<WhisperChatProps> = ({ items, users, onAdd, onUpdate
     appendMessage('user', text);
 
     try {
+      if (routedAgent === 'recommender') {
+        console.log('Router: delegating to Vertex recommender agent');
+        await sendToRecommenderAgent(text);
+        return;
+      }
+
+      console.log('Router: using legacy Gemini flow', routedAgent);
       const response = await ai.models.generateContent({
         model: 'gemini-2.5-flash',
         contents: nextHistory,
@@ -143,6 +220,7 @@ const WhisperChat: React.FC<WhisperChatProps> = ({ items, users, onAdd, onUpdate
         setHistory(nextHistory);
       }
     } catch (e) {
+      console.log('Chat error', e);
       appendMessage('model', 'Tuve un problema al responder. Intenta de nuevo.');
     } finally {
       setIsLoading(false);
@@ -159,9 +237,11 @@ const WhisperChat: React.FC<WhisperChatProps> = ({ items, users, onAdd, onUpdate
   const startRecording = async () => {
     if (!API_KEY) return;
     try {
+      console.log('Voice: requesting permissions');
       const { status } = await Audio.requestPermissionsAsync();
       if (status !== 'granted') return;
 
+      console.log('Voice: starting recording');
       await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true });
       const recording = new Audio.Recording();
       await recording.prepareToRecordAsync(Audio.RecordingOptionsPresets.HIGH_QUALITY);
@@ -176,6 +256,7 @@ const WhisperChat: React.FC<WhisperChatProps> = ({ items, users, onAdd, onUpdate
   const stopRecording = async () => {
     if (!recordingRef.current) return;
     try {
+      console.log('Voice: stopping recording');
       await recordingRef.current.stopAndUnloadAsync();
       const uri = recordingRef.current.getURI();
       recordingRef.current = null;
@@ -198,6 +279,7 @@ const WhisperChat: React.FC<WhisperChatProps> = ({ items, users, onAdd, onUpdate
   const transcribeAudio = async (base64: string) => {
     if (!API_KEY) return '';
     try {
+      console.log('Voice: sending transcription request');
       const ai = new GoogleGenAI({ apiKey: API_KEY });
       const response = await ai.models.generateContent({
         model: 'gemini-2.5-flash',
